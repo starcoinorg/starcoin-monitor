@@ -45,6 +45,8 @@ pub struct Meta {
     pub namespace: String,
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "deletionTimestamp")]
+    pub deletion_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,6 +59,7 @@ pub struct Status {
     pub pod_ip: Option<String>,
     #[serde(default)]
     pub container_statuses: Vec<ContainerStatus>,
+    pub start_time: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize)]

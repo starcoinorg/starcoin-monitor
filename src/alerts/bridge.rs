@@ -9,7 +9,8 @@ use anyhow::Result;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-const BRIDGE_URL: &str = "http://bridge-indexer-main-main.starcoin-native-bridge.svc.cluster.local";
+pub const BRIDGE_URL: &str =
+    "http://bridge-indexer-main-main.starcoin-native-bridge.svc.cluster.local";
 const MAX_UNCLAIMED_SECS: u64 = 7200;
 /// Stuck deposits already handled by hand: STC->ETH nonce 7, ETH->STC nonces 8 and 9.
 const IGNORED: [&str; 3] = ["0:7", "10:8", "10:9"];

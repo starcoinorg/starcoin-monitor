@@ -35,4 +35,18 @@ impl Kube {
             .with_context(|| format!("GET {path}"))?;
         Ok(resp.error_for_status()?.json().await?)
     }
+
+    /// Plain-text GET, for pod logs.
+    pub async fn get_text(&self, path: &str) -> Result<String> {
+        let token = std::fs::read_to_string(format!("{SA_DIR}/token"))
+            .context("read service account token")?;
+        let resp = self
+            .http
+            .get(format!("{K8S_API}{path}"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        Ok(resp.error_for_status()?.text().await?)
+    }
 }

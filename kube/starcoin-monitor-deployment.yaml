@@ -42,6 +42,34 @@ subjects:
   name: starcoin-monitor
   namespace: default
 ---
+# The edge-ban heartbeat check reads that job's logs in web-entry.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: starcoin-monitor-edge-ban-logs
+  namespace: web-entry
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods/log
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: starcoin-monitor-edge-ban-logs
+  namespace: web-entry
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: starcoin-monitor-edge-ban-logs
+subjects:
+- kind: ServiceAccount
+  name: starcoin-monitor
+  namespace: default
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 /// Polled over HTTP on purpose: this check must not depend on the websocket the
 /// large-transfer watcher uses.
-const MAIN_RPC_URLS: [&str; 2] = [
+pub const MAIN_RPC_URLS: [&str; 2] = [
     "http://starcoin-svc.starcoin-main.svc.cluster.local",
     "http://main.seed.starcoin.org",
 ];

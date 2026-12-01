@@ -1,14 +1,19 @@
 // Copyright (c) The Starcoin Core Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Infrastructure alerts: Main block production, pool settlement and payouts, bridge transfers, disk
-//! usage, pod crashes, Main seed lag, and chain-wide supply, Treasury, DAO and config changes. Each check runs on its own schedule in one thread and reports through the
-//! same Telegram bot as the large-transfer alerts.
+//! Infrastructure alerts: Main block production, pool settlement and payouts, bridge transfers,
+//! bridge pause and indexer lag, public site and API availability, miners online, the edge-ban
+//! loop, disk usage, pod crashes, Main seed lag, and chain-wide supply, Treasury, DAO and config
+//! changes. Each check runs on its own schedule in one thread and reports through the same
+//! Telegram bot as the large-transfer alerts.
 
 pub mod bridge;
 pub mod chain;
 pub mod disk;
+pub mod edge_ban;
+pub mod endpoints;
 pub mod governance;
+pub mod indexer;
 pub mod kube;
 pub mod pods;
 pub mod rule;
@@ -44,6 +49,30 @@ const SEED_LAG: Rule = Rule {
     after: 3,
     repeat: Duration::from_secs(1200),
 };
+/// A paused bridge alerts at once.
+const BRIDGE_PAUSED: Rule = Rule {
+    every: Duration::from_secs(60),
+    after: 1,
+    repeat: Duration::from_secs(1200),
+};
+/// Indexer reachability and lag, and public endpoints: three bad minutes ride out restarts
+/// and RPC blips.
+const INDEXER_LAG: Rule = Rule {
+    every: Duration::from_secs(60),
+    after: 3,
+    repeat: Duration::from_secs(1200),
+};
+const ENDPOINT: Rule = Rule {
+    every: Duration::from_secs(60),
+    after: 3,
+    repeat: Duration::from_secs(1200),
+};
+/// Two bad passes (10 min) ride out a rollout or a kube API blip.
+const EDGE_BAN: Rule = Rule {
+    every: Duration::from_secs(300),
+    after: 2,
+    repeat: Duration::from_secs(6 * 3600),
+};
 const BRIDGE_EVERY: Duration = Duration::from_secs(300);
 const GOVERNANCE_EVERY: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_secs(30);
@@ -56,16 +85,22 @@ enum Check {
     Bridge,
     Pods,
     Governance,
+    Indexer,
+    Endpoints,
+    EdgeBan,
 }
 
 impl Check {
-    const ALL: [Check; 6] = [
+    const ALL: [Check; 9] = [
         Check::Block,
         Check::Settlement,
         Check::Disk,
         Check::Bridge,
         Check::Pods,
         Check::Governance,
+        Check::Indexer,
+        Check::Endpoints,
+        Check::EdgeBan,
     ];
 
     fn every(self) -> Duration {
@@ -76,6 +111,9 @@ impl Check {
             Check::Bridge => BRIDGE_EVERY,
             Check::Pods => POD.every,
             Check::Governance => GOVERNANCE_EVERY,
+            Check::Indexer => INDEXER_LAG.every,
+            Check::Endpoints => ENDPOINT.every,
+            Check::EdgeBan => EDGE_BAN.every,
         }
     }
 }
@@ -115,6 +153,76 @@ fn messages(
     out
 }
 
+/// Recovers bad alarms under `prefix` whose key no longer appears (a deleted pod never reports
+/// healthy again, so its alarm would stay bad forever).
+fn retire_missing(
+    alarms: &mut HashMap<String, Alarm>,
+    prefix: &str,
+    present: &[Finding],
+) -> Vec<String> {
+    let gone: Vec<String> = alarms
+        .keys()
+        .filter(|k| k.starts_with(prefix) && !present.iter().any(|f| &f.key == *k))
+        .cloned()
+        .collect();
+    let mut out = vec![];
+    for k in gone {
+        if alarms.remove(&k).is_some_and(|a| a.was_sent()) {
+            out.push(format!(
+                "[RECOVERY] Starcoin {k}
+gone"
+            ));
+        }
+    }
+    out
+}
+
+/// Runs one check and returns the messages to send.
+async fn run_check(
+    check: Check,
+    alarms: &mut HashMap<String, Alarm>,
+    bridge: &mut bridge::Bridge,
+    governance: &mut governance::Governance,
+    http: &reqwest::Client,
+    kube: &Option<kube::Kube>,
+    t: UnixSecs,
+) -> Vec<String> {
+    match check {
+        Check::Block => messages(alarms, chain::check_block(http, t).await, t, &BLOCK),
+        Check::Settlement => messages(
+            alarms,
+            chain::check_settlement(http, t).await,
+            t,
+            &SETTLEMENT,
+        ),
+        Check::Disk => messages(alarms, disk::check(kube, t).await, t, &DISK),
+        Check::Bridge => bridge.run(http, t).await,
+        Check::Governance => governance.run(http, t).await,
+        Check::Pods => {
+            let (pod, lag) = pods::check(kube, http, t).await;
+            let listed = pod
+                .iter()
+                .any(|f| f.key == "pods-read" && f.problem.is_none());
+            let mut m = if listed {
+                retire_missing(alarms, "pod ", &pod)
+            } else {
+                vec![]
+            };
+            m.extend(messages(alarms, pod, t, &POD));
+            m.extend(messages(alarms, lag, t, &SEED_LAG));
+            m
+        }
+        Check::Indexer => {
+            let f = indexer::check(http).await;
+            let mut m = messages(alarms, f.paused, t, &BRIDGE_PAUSED);
+            m.extend(messages(alarms, f.slow, t, &INDEXER_LAG));
+            m
+        }
+        Check::Endpoints => messages(alarms, endpoints::check(http).await, t, &ENDPOINT),
+        Check::EdgeBan => messages(alarms, edge_ban::check(kube, t).await, t, &EDGE_BAN),
+    }
+}
+
 pub fn run(tg_bot: Arc<TelegramBot>) -> anyhow::Result<JoinHandle<()>> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -144,26 +252,16 @@ pub fn run(tg_bot: Arc<TelegramBot>) -> anyhow::Result<JoinHandle<()>> {
                         continue;
                     }
                     due.insert(check, t + check.every().as_secs());
-                    let msgs = match check {
-                        Check::Block => {
-                            messages(&mut alarms, chain::check_block(&http, t).await, t, &BLOCK)
-                        }
-                        Check::Settlement => messages(
-                            &mut alarms,
-                            chain::check_settlement(&http, t).await,
-                            t,
-                            &SETTLEMENT,
-                        ),
-                        Check::Disk => messages(&mut alarms, disk::check(&kube, t).await, t, &DISK),
-                        Check::Bridge => bridge.run(&http, t).await,
-                        Check::Governance => governance.run(&http, t).await,
-                        Check::Pods => {
-                            let (pod, lag) = pods::check(&kube, &http, t).await;
-                            let mut m = messages(&mut alarms, pod, t, &POD);
-                            m.extend(messages(&mut alarms, lag, t, &SEED_LAG));
-                            m
-                        }
-                    };
+                    let msgs = run_check(
+                        check,
+                        &mut alarms,
+                        &mut bridge,
+                        &mut governance,
+                        &http,
+                        &kube,
+                        t,
+                    )
+                    .await;
                     let bad: Vec<_> = alarms
                         .iter()
                         .filter(|(_, a)| a.is_bad())
@@ -199,5 +297,16 @@ mod tests {
         let good = vec![Finding::new("pvc a/b", None, "70% used")];
         let m = messages(&mut alarms, good, 300, &DISK);
         assert_eq!(m, vec!["[RECOVERY] Starcoin pvc a/b\n70% used"]);
+    }
+
+    #[test]
+    fn a_deleted_pod_recovers_once() {
+        let mut alarms = HashMap::new();
+        let crash = vec![Finding::new("pod ns/old", Some("restarted".into()), "")];
+        assert_eq!(messages(&mut alarms, crash, 0, &POD).len(), 1);
+        let now_listed = vec![Finding::new("pod ns/new", None, "")];
+        let m = retire_missing(&mut alarms, "pod ", &now_listed);
+        assert_eq!(m, vec!["[RECOVERY] Starcoin pod ns/old\ngone"]);
+        assert!(retire_missing(&mut alarms, "pod ", &now_listed).is_empty());
     }
 }

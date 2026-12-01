@@ -54,6 +54,11 @@ impl Alarm {
         self.bad > 0
     }
 
+    /// Whether an alert went out for the current bad run.
+    pub fn was_sent(&self) -> bool {
+        self.last_sent.is_some()
+    }
+
     pub fn step(self, bad: bool, now: UnixSecs, rule: &Rule) -> (Alarm, Option<Action>) {
         if !bad {
             let action = self.last_sent.map(|_| Action::Recover);

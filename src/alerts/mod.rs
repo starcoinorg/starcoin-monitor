@@ -55,14 +55,20 @@ const BRIDGE_PAUSED: Rule = Rule {
     after: 1,
     repeat: Duration::from_secs(1200),
 };
-/// Indexer reachability and lag, and public endpoints: three bad minutes ride out restarts
-/// and RPC blips.
+/// Indexer reachability and lag: three bad minutes ride out restarts and RPC blips.
 const INDEXER_LAG: Rule = Rule {
     every: Duration::from_secs(60),
     after: 3,
     repeat: Duration::from_secs(1200),
 };
+/// Endpoints debounce per URL themselves (endpoints::FAILED_PASSES), so this alerts at once.
 const ENDPOINT: Rule = Rule {
+    every: Duration::from_secs(60),
+    after: 1,
+    repeat: Duration::from_secs(1200),
+};
+/// Miners online: three bad minutes ride out a pool restart.
+const MINERS: Rule = Rule {
     every: Duration::from_secs(60),
     after: 3,
     repeat: Duration::from_secs(1200),
@@ -177,12 +183,19 @@ gone"
     out
 }
 
+/// Checks that keep state between passes.
+#[derive(Default)]
+struct Stateful {
+    bridge: bridge::Bridge,
+    governance: governance::Governance,
+    endpoints: endpoints::Endpoints,
+}
+
 /// Runs one check and returns the messages to send.
 async fn run_check(
     check: Check,
     alarms: &mut HashMap<String, Alarm>,
-    bridge: &mut bridge::Bridge,
-    governance: &mut governance::Governance,
+    state: &mut Stateful,
     http: &reqwest::Client,
     kube: &Option<kube::Kube>,
     t: UnixSecs,
@@ -196,8 +209,8 @@ async fn run_check(
             &SETTLEMENT,
         ),
         Check::Disk => messages(alarms, disk::check(kube, t).await, t, &DISK),
-        Check::Bridge => bridge.run(http, t).await,
-        Check::Governance => governance.run(http, t).await,
+        Check::Bridge => state.bridge.run(http, t).await,
+        Check::Governance => state.governance.run(http, t).await,
         Check::Pods => {
             let (pod, lag) = pods::check(kube, http, t).await;
             let listed = pod
@@ -218,7 +231,12 @@ async fn run_check(
             m.extend(messages(alarms, f.slow, t, &INDEXER_LAG));
             m
         }
-        Check::Endpoints => messages(alarms, endpoints::check(http).await, t, &ENDPOINT),
+        Check::Endpoints => {
+            let f = state.endpoints.check(http).await;
+            let mut m = messages(alarms, vec![f.endpoints], t, &ENDPOINT);
+            m.extend(messages(alarms, vec![f.miners], t, &MINERS));
+            m
+        }
         Check::EdgeBan => messages(alarms, edge_ban::check(kube, t).await, t, &EDGE_BAN),
     }
 }
@@ -242,8 +260,7 @@ pub fn run(tg_bot: Arc<TelegramBot>) -> anyhow::Result<JoinHandle<()>> {
         rt.block_on(async move {
             info!("alerts | started");
             let mut alarms = HashMap::new();
-            let mut bridge = bridge::Bridge::default();
-            let mut governance = governance::Governance::default();
+            let mut state = Stateful::default();
             let mut due: HashMap<Check, UnixSecs> = HashMap::new();
             loop {
                 let t = now();
@@ -252,16 +269,7 @@ pub fn run(tg_bot: Arc<TelegramBot>) -> anyhow::Result<JoinHandle<()>> {
                         continue;
                     }
                     due.insert(check, t + check.every().as_secs());
-                    let msgs = run_check(
-                        check,
-                        &mut alarms,
-                        &mut bridge,
-                        &mut governance,
-                        &http,
-                        &kube,
-                        t,
-                    )
-                    .await;
+                    let msgs = run_check(check, &mut alarms, &mut state, &http, &kube, t).await;
                     let bad: Vec<_> = alarms
                         .iter()
                         .filter(|(_, a)| a.is_bad())

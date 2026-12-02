@@ -90,7 +90,7 @@ spec:
       serviceAccountName: starcoin-monitor
       containers:
         - name: starcoin-monitor
-          image: ghcr.io/starcoinorg/starcoin-monitor:sha-0917684
+          image: ghcr.io/starcoinorg/starcoin-monitor:sha-3e9204e
           imagePullPolicy: Always
           env:
             - name: STARCOIN_RPC_URL

@@ -26,6 +26,7 @@ const BRIDGE_MAX_TOTAL_BYTES: usize = 1024 * 1024;
 const SEED_NAMESPACE: &str = "starcoin-main";
 const SEED_PODS: [&str; 2] = ["starcoin-0", "starcoin-1"];
 const CONTRACT_INTERNAL_ERR_MIN: usize = 10;
+const PROXY_503_BURST_MIN: usize = 5;
 
 const BRIDGE_NAMESPACE: &str = "starcoin-native-bridge";
 const BRIDGE_CONTAINER: &str = "starcoin-bridge";
@@ -55,7 +56,9 @@ struct RpcHits {
     contained_panics: usize,
     contract_internal_errors: usize,
     proxy_5xx: usize,
+    proxy_503: usize,
     proxy_clients: BTreeSet<String>,
+    proxy_503_clients: BTreeSet<String>,
 }
 
 fn sanitize_inline(s: &str, max_chars: usize) -> String {
@@ -79,7 +82,7 @@ fn scan_seed_logs(logs: &str, hits: &mut RpcHits) {
     }
 }
 
-/// Extract client IP from a JSON or nginx `escape=json` (potentially non-UTF-8 `\xNN`) log line.
+/// Extract a string field from a JSON or nginx `escape=json` (potentially non-UTF-8 `\xNN`) line.
 fn extract_json_string_field(line: &str, field: &str) -> Option<String> {
     let needle = format!("\"{field}\":\"");
     let start = line.find(&needle)? + needle.len();
@@ -93,6 +96,40 @@ fn extract_json_string_field(line: &str, field: &str) -> Option<String> {
     }
 }
 
+/// Extract an unsigned integer field from a JSON or truncated/binary nginx `escape=json` line.
+fn extract_json_u64_field(line: &str, field: &str) -> Option<u64> {
+    let needle = format!("\"{field}\":");
+    let start = line.find(&needle)? + needle.len();
+    let digits: String = line[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn record_proxy_status(hits: &mut RpcHits, status: u64, client: Option<String>) {
+    if status < 500 {
+        return;
+    }
+    if status == 503 {
+        // Isolated 503s (e.g. stray port scanners) are ignored until PROXY_503_BURST_MIN,
+        // while still alerting on 503 floods that could otherwise evict 502/504 lines.
+        hits.proxy_503 += 1;
+        if let Some(c) = client {
+            if hits.proxy_503_clients.len() < 5 {
+                hits.proxy_503_clients.insert(c);
+            }
+        }
+        return;
+    }
+    hits.proxy_5xx += 1;
+    if let Some(c) = client {
+        if hits.proxy_clients.len() < 5 {
+            hits.proxy_clients.insert(c);
+        }
+    }
+}
+
 fn scan_proxy_logs(logs: &str, hits: &mut RpcHits) {
     for line in logs.lines() {
         let trimmed = line.trim();
@@ -101,36 +138,35 @@ fn scan_proxy_logs(logs: &str, hits: &mut RpcHits) {
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
             let status = v["status"].as_u64().unwrap_or(0);
-            if status >= 500 {
-                hits.proxy_5xx += 1;
-                if let Some(client) = v["client"].as_str().filter(|s| !s.is_empty()) {
-                    if hits.proxy_clients.len() < 5 {
-                        hits.proxy_clients.insert(sanitize_inline(client, 48));
-                    }
-                }
-            }
-        } else if trimmed.starts_with("{\"time\":") && trimmed.contains("\"status\":5") {
-            // Fallback for binary POST bodies where nginx escape=json emits `\xNN` (invalid JSON).
-            hits.proxy_5xx += 1;
-            if let Some(client) = extract_json_string_field(trimmed, "client") {
-                if hits.proxy_clients.len() < 5 {
-                    hits.proxy_clients.insert(client);
-                }
-            }
+            let client = v["client"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_inline(s, 48));
+            record_proxy_status(hits, status, client);
+        } else if trimmed.starts_with("{\"time\":") {
+            // Fallback for binary or >512B truncated POST bodies where nginx escape=json
+            // emits `\xNN` or the line is cut mid-body.
+            let Some(status) = extract_json_u64_field(trimmed, "status") else {
+                continue;
+            };
+            let client = extract_json_string_field(trimmed, "client");
+            record_proxy_status(hits, status, client);
         }
     }
 }
 
 fn rpc_finding_from_hits(hits: &RpcHits) -> Finding {
     let contract_burst = hits.contract_internal_errors >= CONTRACT_INTERNAL_ERR_MIN;
-    let triggered = hits.contained_panics > 0 || hits.proxy_5xx > 0 || contract_burst;
+    let proxy_503_burst = hits.proxy_503 >= PROXY_503_BURST_MIN;
+    let triggered =
+        hits.contained_panics > 0 || hits.proxy_5xx > 0 || proxy_503_burst || contract_burst;
     if !triggered {
         return Finding::new(
             RPC_KEY,
             None,
             format!(
-                "no RPC security events in last 10 min (contract_err={})",
-                hits.contract_internal_errors
+                "no RPC security events in last 10 min (contract_err={} proxy_503={})",
+                hits.contract_internal_errors, hits.proxy_503
             ),
         );
     }
@@ -147,19 +183,30 @@ fn rpc_finding_from_hits(hits: &RpcHits) -> Finding {
     if hits.proxy_5xx > 0 {
         parts.push(format!("proxy_5xx={}", hits.proxy_5xx));
     }
-    let clients = if hits.proxy_clients.is_empty() {
+    if proxy_503_burst {
+        parts.push(format!("proxy_503={}", hits.proxy_503));
+    }
+    let mut merged_clients = hits.proxy_clients.clone();
+    if proxy_503_burst {
+        for c in &hits.proxy_503_clients {
+            if merged_clients.len() >= 5 {
+                break;
+            }
+            merged_clients.insert(c.clone());
+        }
+    }
+    let clients = if merged_clients.is_empty() {
         String::new()
     } else {
         format!(
             " clients=[{}]",
-            hits.proxy_clients
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            merged_clients.into_iter().collect::<Vec<_>>().join(", ")
         )
     };
-    let total = hits.contained_panics + hits.proxy_5xx + usize::from(contract_burst) * hits.contract_internal_errors;
+    let total = hits.contained_panics
+        + hits.proxy_5xx
+        + usize::from(proxy_503_burst) * hits.proxy_503
+        + usize::from(contract_burst) * hits.contract_internal_errors;
     Finding::new(
         RPC_KEY,
         Some(format!("{total} RPC security event(s) in last 10 min")),
@@ -333,6 +380,70 @@ mod tests {
             "2026-12-18 INFO rpc_call\t1\t1.2.3.4\tmethod\tcontract.call\t-32603\t10\t\n";
         scan_seed_logs(seed_logs, &mut hits);
         assert_eq!(rpc_finding_from_hits(&hits).problem, None);
+    }
+
+    #[test]
+    fn proxy_503_requires_burst_and_isolates_subthreshold_clients() {
+        let mut hits = RpcHits::default();
+        // Isolated 503s (including empty-body scanner, truncated >512B, and binary fallback)
+        // below PROXY_503_BURST_MIN do not alert.
+        let subthreshold_503s = concat!(
+            r#"{"time":"2026-12-18T20:27:33+00:00","client":"172.237.88.137","lb_peer":"172.237.88.137","status":503,"upstream":"503","seconds":0.000,"bytes":161,"body":""}"#,
+            "\n",
+            r#"{"time":"2026-12-18T20:27:33+00:00","client":"10.0.0.9","status":503,"body":"{\"method\":\"node.info\"}"}"#,
+            "\n",
+            r#"{"time":"2026-12-18T20:27:33+00:00","client":"10.0.0.9","status":503,"body":"\xFF\xFE"}"#,
+            "\n",
+            r#"{"time":"2026-12-18T20:27:33+00:00","client":"10.0.0.9","status":503,"body":"truncated-line-without-closing-quote"#,
+            "\n",
+        );
+        scan_proxy_logs(subthreshold_503s, &mut hits);
+        assert_eq!(rpc_finding_from_hits(&hits).problem, None);
+
+        // Unrelated alert while proxy_503 < 5 must not leak sub-threshold 503 clients.
+        let mut with_panic = RpcHits {
+            contained_panics: 1,
+            proxy_503: hits.proxy_503,
+            proxy_503_clients: hits.proxy_503_clients.clone(),
+            ..Default::default()
+        };
+        let panic_only = rpc_finding_from_hits(&with_panic);
+        assert!(panic_only.problem.is_some());
+        assert!(!panic_only.detail.contains("172.237.88.137"));
+        assert!(!panic_only.detail.contains("10.0.0.9"));
+        assert!(!panic_only.detail.contains("proxy_503"));
+
+        // 5th 503 crosses PROXY_503_BURST_MIN and alerts with client IPs.
+        scan_proxy_logs(
+            r#"{"time":"2026-12-18T20:27:34+00:00","client":"10.0.0.9","status":503,"body":""}"#,
+            &mut hits,
+        );
+        let f = rpc_finding_from_hits(&hits);
+        assert!(f.problem.unwrap().contains("5 RPC security event"));
+        assert!(f.detail.contains("proxy_503=5"));
+        assert!(f.detail.contains("172.237.88.137"));
+        assert!(f.detail.contains("10.0.0.9"));
+
+        // Ensure with_panic is also clean when merged.
+        with_panic.proxy_503 = 5;
+        let merged = rpc_finding_from_hits(&with_panic);
+        assert!(merged.detail.contains("contained_panics=1"));
+        assert!(merged.detail.contains("proxy_503=5"));
+    }
+
+    #[test]
+    fn proxy_502_and_504_alert_immediately_even_with_empty_body() {
+        for status in [502u64, 504u64] {
+            let mut hits = RpcHits::default();
+            let line = format!(
+                r#"{{"time":"2026-12-18T20:27:33+00:00","client":"1.2.3.4","status":{status},"body":""}}"#
+            );
+            scan_proxy_logs(&line, &mut hits);
+            let f = rpc_finding_from_hits(&hits);
+            assert!(f.problem.is_some(), "status {status} should alert");
+            assert!(f.detail.contains("proxy_5xx=1"));
+            assert!(f.detail.contains("1.2.3.4"));
+        }
     }
 
     #[test]

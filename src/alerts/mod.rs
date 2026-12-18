@@ -138,6 +138,34 @@ fn now() -> UnixSecs {
     chrono::Utc::now().timestamp() as UnixSecs
 }
 
+/// Applies the rule to informational security notices (e.g. already-blocked scans):
+/// sends `[INFO]` instead of `[ALERT]` and suppresses `[RECOVERY]` noise.
+fn info_messages(
+    alarms: &mut HashMap<String, Alarm>,
+    findings: Vec<Finding>,
+    now: UnixSecs,
+    rule: &Rule,
+) -> Vec<String> {
+    let mut out = vec![];
+    for f in findings {
+        if let Some(p) = &f.problem {
+            info!("alerts | {}: {p} {}", f.key, f.detail);
+        }
+        let alarm = alarms.entry(f.key.clone()).or_default();
+        let (next, action) = alarm.step(f.problem.is_some(), now, rule);
+        *alarm = next;
+        if matches!(action, Some(Action::Alert)) {
+            out.push(format!(
+                "[INFO] Starcoin {}: {}\n{}",
+                f.key,
+                f.problem.unwrap_or_default(),
+                f.detail
+            ));
+        }
+    }
+    out
+}
+
 /// Applies the rule to each finding and returns the messages to send.
 fn messages(
     alarms: &mut HashMap<String, Alarm>,
@@ -251,21 +279,19 @@ async fn run_check(
             let f = edge_ban::check(kube, t).await;
             let mut m = messages(alarms, vec![f.health], t, &EDGE_BAN);
             if let Some(targeted) = f.targeted {
-                m.extend(messages(alarms, vec![targeted], t, &SECURITY_ALERT));
+                m.extend(info_messages(alarms, vec![targeted], t, &SECURITY_ALERT));
             }
             m
         }
         Check::Security => {
             let f = rpc_security::check(kube).await;
             let mut m = messages(alarms, vec![f.log_read], t, &EDGE_BAN);
-            let mut sec = Vec::new();
             if let Some(rpc) = f.rpc {
-                sec.push(rpc);
+                m.extend(messages(alarms, vec![rpc], t, &SECURITY_ALERT));
             }
             if let Some(bridge) = f.bridge_probes {
-                sec.push(bridge);
+                m.extend(info_messages(alarms, vec![bridge], t, &SECURITY_ALERT));
             }
-            m.extend(messages(alarms, sec, t, &SECURITY_ALERT));
             m
         }
     }

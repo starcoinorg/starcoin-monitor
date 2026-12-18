@@ -70,6 +70,69 @@ subjects:
   name: starcoin-monitor
   namespace: default
 ---
+# RPC security alerts read Main seed logs (starcoin & rpc-proxy containers) in starcoin-main.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: starcoin-monitor-seed-logs
+  namespace: starcoin-main
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods/log
+  resourceNames:
+  - starcoin-0
+  - starcoin-1
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: starcoin-monitor-seed-logs
+  namespace: starcoin-main
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: starcoin-monitor-seed-logs
+subjects:
+- kind: ServiceAccount
+  name: starcoin-monitor
+  namespace: default
+---
+# Bridge probe alerts read signer pod logs in starcoin-native-bridge.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: starcoin-monitor-bridge-logs
+  namespace: starcoin-native-bridge
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods/log
+  resourceNames:
+  - starcoin-bridge-main-main-0
+  - starcoin-bridge-main-main-1
+  - starcoin-bridge-main-main-2
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: starcoin-monitor-bridge-logs
+  namespace: starcoin-native-bridge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: starcoin-monitor-bridge-logs
+subjects:
+- kind: ServiceAccount
+  name: starcoin-monitor
+  namespace: default
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

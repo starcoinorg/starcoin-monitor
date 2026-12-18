@@ -16,6 +16,7 @@ pub mod governance;
 pub mod indexer;
 pub mod kube;
 pub mod pods;
+pub mod rpc_security;
 pub mod rule;
 
 use crate::telegram::TelegramBot;
@@ -79,6 +80,12 @@ const EDGE_BAN: Rule = Rule {
     after: 2,
     repeat: Duration::from_secs(6 * 3600),
 };
+/// Active-attack alerts: fire immediately on confirmed hits, cooled down to 1 message per 30 min.
+const SECURITY_ALERT: Rule = Rule {
+    every: Duration::from_secs(120),
+    after: 1,
+    repeat: Duration::from_secs(1800),
+};
 const BRIDGE_EVERY: Duration = Duration::from_secs(300);
 const GOVERNANCE_EVERY: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_secs(30);
@@ -94,10 +101,11 @@ enum Check {
     Indexer,
     Endpoints,
     EdgeBan,
+    Security,
 }
 
 impl Check {
-    const ALL: [Check; 9] = [
+    const ALL: [Check; 10] = [
         Check::Block,
         Check::Settlement,
         Check::Disk,
@@ -107,6 +115,7 @@ impl Check {
         Check::Indexer,
         Check::Endpoints,
         Check::EdgeBan,
+        Check::Security,
     ];
 
     fn every(self) -> Duration {
@@ -120,6 +129,7 @@ impl Check {
             Check::Indexer => INDEXER_LAG.every,
             Check::Endpoints => ENDPOINT.every,
             Check::EdgeBan => EDGE_BAN.every,
+            Check::Security => SECURITY_ALERT.every,
         }
     }
 }
@@ -237,7 +247,27 @@ async fn run_check(
             m.extend(messages(alarms, vec![f.miners], t, &MINERS));
             m
         }
-        Check::EdgeBan => messages(alarms, edge_ban::check(kube, t).await, t, &EDGE_BAN),
+        Check::EdgeBan => {
+            let f = edge_ban::check(kube, t).await;
+            let mut m = messages(alarms, vec![f.health], t, &EDGE_BAN);
+            if let Some(targeted) = f.targeted {
+                m.extend(messages(alarms, vec![targeted], t, &SECURITY_ALERT));
+            }
+            m
+        }
+        Check::Security => {
+            let f = rpc_security::check(kube).await;
+            let mut m = messages(alarms, vec![f.log_read], t, &EDGE_BAN);
+            let mut sec = Vec::new();
+            if let Some(rpc) = f.rpc {
+                sec.push(rpc);
+            }
+            if let Some(bridge) = f.bridge_probes {
+                sec.push(bridge);
+            }
+            m.extend(messages(alarms, sec, t, &SECURITY_ALERT));
+            m
+        }
     }
 }
 
